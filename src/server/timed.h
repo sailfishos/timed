@@ -27,6 +27,7 @@
 #define TIMED_H
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QDBusConnectionInterface>
 #include <QDBusServiceWatcher>
 #include <QMetaMethod>
@@ -136,6 +137,14 @@ public:
         am->cancel_events(cookies, failed);
     }
     bool dismiss(cookie_t c) { return am->dismiss_by_cookie(c); }
+    bool skip_alarm_occurrence(cookie_t c, ticker_t expected_trigger)
+    {
+        return am->skip_alarm_occurrence(c, expected_trigger);
+    }
+    bool snooze_alarm_occurrence(cookie_t c, ticker_t expected_trigger)
+    {
+        return am->snooze_alarm_occurrence(c, expected_trigger);
+    }
     void alarm_gate(bool value) { return am->alarm_gate(value); }
     int default_snooze(int value) { return settings->default_snooze(value); }
     bool get_alarm_present();
@@ -145,10 +154,15 @@ public:
     QDBusConnectionInterface *ses_iface;
 
     map<int, unsigned> children;
+    QElapsedTimer preview_interface_failure;
 
 public Q_SLOTS:
     void system_owner_changed(const QString &name, const QString &oldowner, const QString &newowner);
     void register_child(unsigned cookie, int pid) { children[pid] = cookie; }
+    void publish_alarm_prealert(uint cookie,
+                                uint trigger,
+                                const QVariantMap &attributes,
+                                int count, int remaining, bool snoozed);
 Q_SIGNALS:
     void voland_registered();
     void voland_unregistered();

@@ -40,6 +40,14 @@ Maemo::Timed::Voland::Interface::Interface(QDBusConnection bus_connection, QObje
                              parent)
 {}
 
+Maemo::Timed::Voland::PreviewInterface::PreviewInterface(QObject *parent)
+    : QDBusAbstractInterface(Maemo::Timed::Voland::service(),
+                             Maemo::Timed::Voland::preview_objpath(),
+                             Maemo::Timed::Voland::preview_interface(),
+                             Maemo::Timed::Voland::bus(),
+                             parent)
+{}
+
 Maemo::Timed::Voland::TaInterface::TaInterface(QObject *parent)
     : QDBusAbstractInterface(Maemo::Timed::Voland::service(),
                              Maemo::Timed::Voland::ta_objpath(),
