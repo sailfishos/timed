@@ -727,6 +727,24 @@ EVENT HANDLING
   consisting of latin letters, digits and underscores and not beginning with a
   digit.
   +
+  The optional "previewTimes" attribute requests previews for events with the
+  reminder flag. Its value is a comma-separated list of positive integers: lead
+  times in seconds before the event trigger. For example, "3600,600,60" requests
+  previews one hour, ten minutes and one minute before the event. Any number of
+  intervals may be supplied, in any order; duplicate intervals are ignored.
+  Missing, empty or invalid values request no previews. Applications choose the
+  intervals; timed does not apply adaptive timing or presentation policy.
+  +
+  If several deadlines have already passed when an event is scheduled or the
+  device resumes, only the latest due preview is sent. The same intervals apply
+  to subsequent occurrences, including snoozed occurrences.
+  +
+  Previews use an optional Voland interface. The publish method receives the
+  cookie, occurrence timestamp, event attributes, number of later preview
+  deadlines and whether the event is snoozed. A remaining count of -1 withdraws
+  the matching occurrence. The UI decides how to present or ignore previews;
+  ordinary ringing and event actions are unaffected by preview support.
+  +
   The value of the TEST attribute (if given) is printed by the daemon together with the
   event cookie after the event is inserted into the event queue, it could be used
   for debugging.

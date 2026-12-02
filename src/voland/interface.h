@@ -84,6 +84,29 @@ public Q_SLOTS:
     virtual bool close(uint cookie) = 0;
 };
 
+// Optional previews, separate from the ringing-alarm object.
+inline const char *preview_interface()
+{
+    return "com.nokia.voland.preview";
+}
+inline const char *preview_objpath()
+{
+    return "/com/nokia/voland/preview";
+}
+class PreviewInterface : public QDBusAbstractInterface
+{
+    Q_OBJECT;
+
+public:
+    PreviewInterface(QObject *parent = NULL);
+    // remaining counts later requested previews; -1 withdraws the occurrence.
+    // snoozed reports event state, leaving presentation policy to the UI.
+    // A true reply acknowledges handling, including intentionally ignored previews.
+    qtdbus_method(publish,
+                  (uint cookie, uint trigger, const QVariantMap &attributes, int remaining, bool snoozed),
+                  cookie, trigger, attributes, remaining, snoozed);
+};
+
 // Test Automation
 
 inline const char *ta_interface()

@@ -33,6 +33,9 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusInterface>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -535,6 +538,11 @@ void Timed::init_create_event_machine()
                      SIGNAL(next_bootup_event(int, int)));
     voland_watcher = NULL;
     QObject::connect(this, SIGNAL(voland_registered()), am, SIGNAL(voland_registered()));
+    QObject::connect(this, &Timed::voland_registered, this, [this]() {
+        if (!am->alarm_previews_enabled)
+            preview_interface_failure.invalidate();
+        am->enable_alarm_previews(true);
+    });
     QObject::connect(this, SIGNAL(voland_unregistered()), am, SIGNAL(voland_unregistered()));
 
     QObject::connect(am, SIGNAL(alarm_present(bool)), this, SLOT(set_alarm_present(bool)));
@@ -542,6 +550,10 @@ void Timed::init_create_event_machine()
                      SIGNAL(alarm_trigger(QMap<QString, QVariant>)),
                      this,
                      SLOT(set_alarm_trigger(QMap<QString, QVariant>)));
+    QObject::connect(am,
+                     &machine_t::alarm_prealert,
+                     this,
+                     &Timed::publish_alarm_prealert);
 }
 
 void Timed::stop_voland_watcher()
@@ -880,6 +892,49 @@ void Timed::system_owner_changed(const QString &name,
                   Maemo::Timed::Voland::service(),
                   name.toStdString().c_str());
 #undef __qstr
+}
+
+void Timed::publish_alarm_prealert(uint cookie,
+                                   uint trigger,
+                                   const QVariantMap &attributes,
+                                   int count, int remaining, bool snoozed)
+{
+    if (!Maemo::Timed::Voland::bus().isConnected()) {
+        log_error("Unable to publish alarm pre-alert: session bus is not connected");
+        return;
+    }
+
+    Maemo::Timed::Voland::PreviewInterface previews;
+    previews.setTimeout(5000);
+    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(
+                previews.publish_async(cookie, trigger, attributes, remaining, snoozed), this);
+    QObject::connect(watcher,
+                     &QDBusPendingCallWatcher::finished,
+                     this,
+                     [this, cookie, trigger, count](QDBusPendingCallWatcher *watcher) {
+        QDBusPendingReply<bool> reply = *watcher;
+        watcher->deleteLater();
+
+        if (reply.isValid() && reply.value()) {
+            preview_interface_failure.invalidate();
+            if (count > 0)
+                am->mark_alarm_prealert_sent(cookie_t(cookie), ticker_t(trigger), count);
+        } else if (reply.isError()
+                   && (reply.error().type() == QDBusError::UnknownMethod
+                       || reply.error().type() == QDBusError::UnknownInterface
+                       || reply.error().type() == QDBusError::UnknownObject
+                       || reply.error().type() == QDBusError::ServiceUnknown)) {
+            // The service name can appear before the preview object is ready.
+            // Allow the existing retry interval before treating it as unsupported.
+            if (!preview_interface_failure.isValid())
+                preview_interface_failure.start();
+            else if (preview_interface_failure.elapsed() >= 60000)
+                am->enable_alarm_previews(false);
+        } else {
+            string err = reply.isValid() ? "false returned" : reply.error().message().toStdString();
+            log_error("Alarm pre-alert publish failed, message: '%s'", err.c_str());
+        }
+    });
 }
 
 void Timed::event_queue_changed()

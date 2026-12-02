@@ -23,6 +23,8 @@
 **   License along with Timed. If not, see http://www.gnu.org/licenses/   **
 **                                                                        **
 ***************************************************************************/
+#include <algorithm>
+#include <functional>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/rtc.h>
@@ -39,8 +41,103 @@
 #include "state.h"
 #include "timed.h"
 
+namespace {
+
+const int AlarmPreAlertRetrySeconds = 60;
+
+bool is_upcoming_alarm_event(event_t *e)
+{
+    return e && (e->flags & EventFlags::Reminder);
+}
+
+QVariantMap preview_attributes(event_t *e)
+{
+    QVariantMap attributes;
+    for (attribute_t::const_iterator it = e->attr.txt.begin(); it != e->attr.txt.end(); ++it)
+        attributes.insert(string_std_to_q(it->first), string_std_to_q(it->second));
+    return attributes;
+}
+
+QList<int> preview_times(event_t *e)
+{
+    QList<int> times;
+    const QStringList parts = string_std_to_q(e->attr("previewTimes")).split(',');
+    for (const QString &part : parts) {
+        bool ok;
+        const int seconds = part.toInt(&ok);
+        if (!ok || seconds <= 0)
+            return QList<int>();
+        times.append(seconds);
+    }
+    std::sort(times.begin(), times.end(), std::greater<int>());
+    times.erase(std::unique(times.begin(), times.end()), times.end());
+    return times;
+}
+
+bool reset_alarm_prealert_count(event_t *e)
+{
+    if (e->alarm_prealert_trigger.value() == e->trigger.value())
+        return false;
+
+    e->alarm_prealert_trigger = e->trigger;
+    e->alarm_prealert_count = 0;
+    return true;
+}
+
+int alarm_prealert_count(event_t *e, ticker_t now)
+{
+    if (!is_upcoming_alarm_event(e) || !e->trigger.is_valid())
+        return 0;
+
+    const QList<int> times = preview_times(e);
+    const int seconds = e->trigger - now;
+    int count = 0;
+    while (count < times.size() && seconds <= times[count])
+        ++count;
+    return count;
+}
+
+ticker_t alarm_prealert_time(event_t *e)
+{
+    if (!is_upcoming_alarm_event(e) || !e->trigger.is_valid())
+        return ticker_t();
+
+    const QList<int> times = preview_times(e);
+    if (e->alarm_prealert_count < times.size())
+        return e->trigger + (-times[e->alarm_prealert_count]);
+    return ticker_t();
+}
+
+int alarm_snooze_length(event_t *e, const Timed *timed)
+{
+    int snooze = e->snooze.empty() ? 0 : e->snooze[0];
+    if (snooze == +1 || snooze <= 0)
+        snooze = timed->settings->get_app_snooze(e->attr("APPLICATION"));
+    return snooze;
+}
+
+void request_alarm_prealert(machine_t *machine, event_t *e, int count)
+{
+    emit machine->alarm_prealert(uint(e->cookie.value()),
+                                 uint(e->trigger.value()),
+                                 preview_attributes(e),
+                                 count, preview_times(e).size() - count,
+                                 bool(e->flags & EventFlags::Snoozing));
+}
+
+bool alarm_occurrence_matches(event_t *e, ticker_t expected_trigger)
+{
+    return is_upcoming_alarm_event(e)
+            && e->trigger.is_valid()
+            && expected_trigger.is_valid()
+            && e->trigger.value() == expected_trigger.value()
+            && (e->flags & EventFlags::Cluster_Queue);
+}
+
+}
+
 machine_t::machine_t(const Timed *daemon)
-    : timed(daemon)
+    : timed(daemon), alarm_previews_enabled(true)
 {
     log_debug();
     // T = transition state
@@ -331,6 +428,11 @@ void machine_t::send_bootup_signal()
     tick = state_queued->next_event_without_bootflag();
     if (tick.is_valid())
         next_non_boot_event = tick.value();
+
+    // Pre-alerts should resume a suspended device, never boot a powered-off one.
+    ticker_t prealert = next_alarm_prealert_wakeup();
+    if (prealert.is_valid() && (!next_non_boot_event || prealert.value() < next_non_boot_event))
+        next_non_boot_event = prealert.value();
 
     log_debug("signalled_bootup=%d, next_bootup=%d", signalled_bootup, next_bootup);
     log_debug("signalled_event=%d, next_event=%d", signalled_non_boot_event, next_non_boot_event);
@@ -651,6 +753,55 @@ bool machine_t::dismiss_by_cookie(cookie_t c)
     return true;
 }
 
+bool machine_t::skip_alarm_occurrence(cookie_t c, ticker_t expected_trigger)
+{
+    event_t *e = find_event(c);
+
+    if (!alarm_occurrence_matches(e, expected_trigger)) {
+        log_warning("stale skip_alarm_occurrence(cookie=%d, expected=%ld)",
+                    c.value(),
+                    expected_trigger.value());
+        return false;
+    }
+
+    e->alarm_skip_until = expected_trigger;
+    e->ticker = ticker_t();
+    e->invalidate_t();
+    e->flags &= ~EventFlags::Snoozing;
+
+    request_state(e, state_served);
+    invoke_process_transition_queue();
+    return true;
+}
+
+bool machine_t::snooze_alarm_occurrence(cookie_t c, ticker_t expected_trigger)
+{
+    event_t *e = find_event(c);
+
+    if (!alarm_occurrence_matches(e, expected_trigger) || (e->flags & EventFlags::Snoozing)) {
+        log_warning("stale snooze_alarm_occurrence(cookie=%d, expected=%ld)",
+                    c.value(),
+                    expected_trigger.value());
+        return false;
+    }
+
+    int snooze = alarm_snooze_length(e, timed);
+    if (snooze <= 0) {
+        log_warning("cannot snooze alarm occurrence [%d]: snooze length is %d",
+                    c.value(),
+                    snooze);
+        return false;
+    }
+
+    e->last_triggered = expected_trigger;
+    e->ticker = expected_trigger + snooze;
+    e->flags |= EventFlags::Snoozing;
+
+    request_state(e, state_scheduler);
+    invoke_process_transition_queue();
+    return true;
+}
+
 event_t *machine_t::find_event(cookie_t c)
 {
     log_assert(!transition_in_progress());
@@ -768,6 +919,9 @@ void machine_t::load_events(const iodata::array *events_data, bool trusted_sourc
             e->b_attr[i].load(a->get(i)->rec()->get("attr")->arr());
 
         e->last_triggered = ticker_t(ee->get("dialog_time")->value());
+        e->alarm_skip_until = ticker_t(ee->get("alarm_skip_until")->value());
+        e->alarm_prealert_trigger = ticker_t(ee->get("alarm_prealert_time")->value());
+        e->alarm_prealert_count = ee->get("alarm_prealert_count")->value();
         e->tsz_max = ee->get("tsz_max")->value();
         e->tsz_counter = ee->get("tsz_counter")->value();
         if (trusted_source) {
@@ -783,6 +937,102 @@ void machine_t::load_events(const iodata::array *events_data, bool trusted_sourc
             e->invalidate_t();
 
         register_event(e);
+    }
+}
+
+void machine_t::enable_alarm_previews(bool enabled)
+{
+    if (alarm_previews_enabled != enabled) {
+        pause_t pause(this);
+        alarm_previews_enabled = enabled;
+    }
+}
+
+void machine_t::withdraw_alarm_prealert(event_t *e)
+{
+    if (alarm_previews_enabled && e->alarm_prealert_trigger.is_valid()
+            && (e->alarm_prealert_count != 0
+                || alarm_prealert_count(e, now()) != 0)) {
+        emit alarm_prealert(uint(e->cookie.value()),
+                            uint(e->alarm_prealert_trigger.value()),
+                            preview_attributes(e), 0, -1, false);
+    }
+    e->alarm_prealert_trigger = ticker_t();
+    e->alarm_prealert_count = 0;
+}
+
+void machine_t::process_alarm_prealerts()
+{
+    if (!alarm_previews_enabled)
+        return;
+
+    ticker_t time_now = now();
+    bool changed = false;
+
+    for (state_queued_t::event_set_t::const_iterator it = state_queued->queue.begin();
+         it != state_queued->queue.end();
+         ++it) {
+        event_t *e = it->second;
+
+        if (!is_upcoming_alarm_event(e))
+            continue;
+
+        if (reset_alarm_prealert_count(e))
+            changed = true;
+
+        int count = alarm_prealert_count(e, time_now);
+        if (e->alarm_prealert_count < count)
+            request_alarm_prealert(this, e, count);
+    }
+
+    if (changed)
+        emit queue_to_be_saved();
+}
+
+ticker_t machine_t::next_alarm_prealert_wakeup()
+{
+    if (!alarm_previews_enabled)
+        return ticker_t();
+
+    ticker_t best;
+    ticker_t time_now = now();
+
+    for (state_queued_t::event_set_t::const_iterator it = state_queued->queue.begin();
+         it != state_queued->queue.end();
+         ++it) {
+        event_t *e = it->second;
+        ticker_t prealert_time = alarm_prealert_time(e);
+
+        if (!prealert_time.is_valid())
+            continue;
+
+        if (prealert_time <= time_now)
+            prealert_time = time_now + AlarmPreAlertRetrySeconds;
+
+        if (!best.is_valid() || prealert_time < best)
+            best = prealert_time;
+    }
+
+    return best;
+}
+
+void machine_t::mark_alarm_prealert_sent(cookie_t c, ticker_t trigger, int count)
+{
+    event_t *e = find_event(c);
+
+    if (!alarm_occurrence_matches(e, trigger)) {
+        log_info("ignored stale alarm pre-alert acknowledgement for cookie=%d trigger=%ld count=%d",
+                 c.value(),
+                 trigger.value(),
+                 count);
+        return;
+    }
+
+    if (count > e->alarm_prealert_count) {
+        pause_t pause(this);
+        e->alarm_prealert_trigger = trigger;
+        e->alarm_prealert_count = count;
+        emit queue_to_be_saved();
     }
 }
 
