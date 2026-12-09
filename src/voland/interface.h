@@ -82,6 +82,7 @@ public Q_SLOTS:
     virtual bool open(const Maemo::Timed::Voland::Reminder &data) = 0;
     virtual bool open(const QList<QVariant> &data) = 0; //{ (void)data ; return false ; } ;
     virtual bool close(uint cookie) = 0;
+    int pid(); // timed calls it to start the service
 };
 
 // Test Automation

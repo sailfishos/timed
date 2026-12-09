@@ -24,6 +24,8 @@
 
 #include "interface.h"
 
+#include <QCoreApplication>
+
 Maemo::Timed::Voland::Interface::Interface(QObject *parent)
     : QDBusAbstractInterface(Maemo::Timed::Voland::service(),
                              Maemo::Timed::Voland::objpath(),
@@ -39,6 +41,11 @@ Maemo::Timed::Voland::Interface::Interface(QDBusConnection bus_connection, QObje
                              bus_connection,
                              parent)
 {}
+
+int Maemo::Timed::Voland::AbstractAdaptor::pid()
+{
+    return QCoreApplication::applicationPid();
+}
 
 Maemo::Timed::Voland::TaInterface::TaInterface(QObject *parent)
     : QDBusAbstractInterface(Maemo::Timed::Voland::service(),
